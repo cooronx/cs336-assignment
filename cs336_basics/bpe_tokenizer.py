@@ -10,13 +10,7 @@ def find_chunk_boundaries(
     file: BinaryIO,
     desired_num_chunks: int,
     split_special_token: bytes,
-) -> list[int]:
-    """
-    Chunk the file into parts that can be counted independently.
-    May return fewer chunks if the boundaries end up overlapping.
-    """
-    assert isinstance(split_special_token, bytes), "Must represent special token as a bytestring"
-    
+) -> list[int]:    
     """
     举个例子
     假设文件大小 103字节, desired_num_chunks = 4
@@ -24,6 +18,9 @@ def find_chunk_boundaries(
     假设文章真正的分割符在 33, 52,86 的位置, 所以我们要把边界调整为[0, 33, 52, 86, 103]
     这个函数完成的就是这件事情
     """
+    
+    assert isinstance(split_special_token, bytes), "Must represent special token as a bytestring"
+    
 
     # 计算文件有多少字节
     file.seek(0, os.SEEK_END)
@@ -61,33 +58,33 @@ def find_chunk_boundaries(
 
     return sorted(set(chunk_boundaries))
 
-def bpe_merge(pair_counts:Counter,counts:Counter):
+def bpe_merge(pair_counts:Counter,pretoken_counts:Counter):
     max_pair = max(
         pair_counts,
         key = lambda pair: (pair_counts[pair],pair)
     )
     
-    merged_counts = Counter()
+    merged_pretoken_counts = Counter()
     # 元组不可变，先变为列表
-    for ch,freq in counts.items():
-        ch_list = list(ch)
+    for tokens,freq in pretoken_counts.items():
+        token_list = list(tokens)
         i = 0
-        merge_ret = list()
-        while i < len(ch_list):
-            tmp = ch_list[i:i+len(max_pair)]
+        merged_tokens = list()
+        while i < len(token_list):
+            tmp = token_list[i:i+len(max_pair)]
             # 合并
             if (tmp == list(max_pair)):
                 merge_str = bytes()
                 for ch in tmp:
                     merge_str += ch
-                merge_ret.append(merge_str)
+                merged_tokens.append(merge_str)
                 i += len(max_pair)
             else:
-                merge_ret.append(ch_list[i])
+                merged_tokens.append(token_list[i])
                 i += 1
-        merged_counts[tuple(merge_ret)] = freq                
+        merged_pretoken_counts[tuple(merged_tokens)] = freq                
     
-    return (merged_counts,max_pair)
+    return (merged_pretoken_counts,max_pair)
 
 def train_bpe(
     input_path: str | os.PathLike,
@@ -106,40 +103,40 @@ def train_bpe(
         # 合并记录
         merges = []
         
-        # 添加特殊token
+        # 词表添加特殊token
         for token in special_tokens:
             vocab_dict[len(vocab_dict)] = token.encode()
-            
-        special_tokens_changed = []
-        # 给每个特殊token先转义，防止和split中的正则冲突
-        for token in special_tokens:
-            special_tokens_changed.append(re.escape(token))
-            
-        pattern = "|".join(special_tokens_changed)
         
-        # The following is a serial implementation, but you can parallelize this
-        # by sending each start/end pair to a set of processes.
-        # gpt2 的正则串，这谁看得懂
+        # 给每个特殊token先转义，防止和split中的正则冲突
+        special_tokens_escaped = []
+        for token in special_tokens:
+            special_tokens_escaped.append(re.escape(token))
+        
+        # 先转义, 再拼接
+        pattern = "|".join(special_tokens_escaped)
+        
+        
+        # gpt2 的正则串，这谁看得懂?
         PAT =  r"""'(?:[sdmt]|ll|ve|re)| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+"""
-        counts = Counter()
+        pretoken_counts = Counter()
+        # 这部分可以多进程并发，也就是一个进程一个chunk
         for start, end in zip(boundaries[:-1], boundaries[1:]):
             f.seek(start)
             chunk = f.read(end - start).decode("utf-8", errors="ignore")
             # 先根据特殊token来分
-            
             chunk_params = re.split(pattern,chunk)
             for params in chunk_params:
                 for i in re.finditer(PAT,params,concurrent=True):
-                    str = i.group().encode()
-                    count_key = tuple(bytes([ch]) for ch in str)
-                    counts[count_key] += 1
+                    pretoken_bytes = i.group().encode()
+                    count_key = tuple(bytes([ch]) for ch in pretoken_bytes)
+                    pretoken_counts[count_key] += 1
         
         while len(vocab_dict) < vocab_size:
             pair_counts = Counter()
-            for ch,freq in counts.items():
+            for ch,freq in pretoken_counts.items():
                 for a,b in pairwise(ch):
                     pair_counts[(a,b)] += freq 
-            (counts,max_pair) = bpe_merge(pair_counts,counts)
+            (pretoken_counts,max_pair) = bpe_merge(pair_counts,pretoken_counts)
             merges.append(max_pair)
             new_byte_token = bytes()
             for bt in max_pair:
