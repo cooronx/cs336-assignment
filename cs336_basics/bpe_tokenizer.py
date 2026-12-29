@@ -1,10 +1,13 @@
-from collections import Counter
+from collections import Counter,defaultdict
 import os
-import heapq
 import regex as re
 from itertools import pairwise
 from typing import BinaryIO
+from multiprocessing import Pool
 
+
+# gpt2 的正则串，这谁看得懂?
+PAT =  r"""'(?:[sdmt]|ll|ve|re)| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+"""
 
 def find_chunk_boundaries(
     file: BinaryIO,
@@ -58,33 +61,41 @@ def find_chunk_boundaries(
 
     return sorted(set(chunk_boundaries))
 
-def bpe_merge(pair_counts:Counter,pretoken_counts:Counter):
-    max_pair = max(
-        pair_counts,
-        key = lambda pair: (pair_counts[pair],pair)
-    )
-    
-    merged_pretoken_counts = Counter()
-    # 元组不可变，先变为列表
-    for tokens,freq in pretoken_counts.items():
-        token_list = list(tokens)
+def bpe_merge(max_pair:tuple,max_pair_idx: set,words: list):
+    # 建立索引后，这里就只需要遍历pair所出现的pretoken就行了
+    for idx in max_pair_idx:
+        word = words[idx]
         i = 0
-        merged_tokens = list()
-        while i < len(token_list):
-            tmp = token_list[i:i+len(max_pair)]
+        merged_token = []
+        while i < len(word):
+            tmp = word[i:i+len(max_pair)]
             # 合并
-            if (tmp == list(max_pair)):
+            if (tmp == max_pair):
                 merge_str = bytes()
                 for ch in tmp:
                     merge_str += ch
-                merged_tokens.append(merge_str)
+                merged_token.append(merge_str)
                 i += len(max_pair)
             else:
-                merged_tokens.append(token_list[i])
-                i += 1
-        merged_pretoken_counts[tuple(merged_tokens)] = freq                
+                merged_token.append(word[i])
+                i += 1           
+        words[idx] = tuple(merged_token)
     
-    return (merged_pretoken_counts,max_pair)
+
+def pretoken_cal(input_path: str,start: int,end: int,pattern: str):
+    pretoken_counts = Counter()
+    #每个进程独立读取文件
+    process_file = open(input_path,"rb")
+    process_file.seek(start)
+    chunk = process_file.read(end - start).decode("utf-8", errors="ignore")
+    # 先根据特殊token来分
+    chunk_params = re.split(pattern,chunk)
+    for params in chunk_params:
+        for i in re.finditer(PAT,params,concurrent=True):
+            pretoken_bytes = i.group().encode()
+            count_key = tuple(bytes([ch]) for ch in pretoken_bytes)
+            pretoken_counts[count_key] += 1
+    return pretoken_counts
 
 def train_bpe(
     input_path: str | os.PathLike,
@@ -115,31 +126,53 @@ def train_bpe(
         # 先转义, 再拼接
         pattern = "|".join(special_tokens_escaped)
         
-        
-        # gpt2 的正则串，这谁看得懂?
-        PAT =  r"""'(?:[sdmt]|ll|ve|re)| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+"""
         pretoken_counts = Counter()
         # 这部分可以多进程并发，也就是一个进程一个chunk
+        pool = Pool(processes=num_processes)
+        task_params = []
         for start, end in zip(boundaries[:-1], boundaries[1:]):
-            f.seek(start)
-            chunk = f.read(end - start).decode("utf-8", errors="ignore")
-            # 先根据特殊token来分
-            chunk_params = re.split(pattern,chunk)
-            for params in chunk_params:
-                for i in re.finditer(PAT,params,concurrent=True):
-                    pretoken_bytes = i.group().encode()
-                    count_key = tuple(bytes([ch]) for ch in pretoken_bytes)
-                    pretoken_counts[count_key] += 1
-        
+            task_params.append((input_path,start,end,pattern))
+        result = pool.starmap(pretoken_cal,task_params)
+        for count_map in result:
+            pretoken_counts.update(count_map)
+
+        words = list(pretoken_counts)
+        freqs = list(pretoken_counts.values())
+        pair_counts = Counter()
+        pair_idx_map = defaultdict(set)
+        for idx,word in enumerate(words):
+            for a,b in pairwise(word):
+                # 统计频率
+                pair_counts[(a,b)] += freqs[idx]
+                # 建立索引
+                pair_idx_map[(a,b)].add(idx)
         while len(vocab_dict) < vocab_size:
-            pair_counts = Counter()
-            for ch,freq in pretoken_counts.items():
-                for a,b in pairwise(ch):
-                    pair_counts[(a,b)] += freq 
-            (pretoken_counts,max_pair) = bpe_merge(pair_counts,pretoken_counts)
+            # 找到本次需要merge的pair
+            max_pair = max(
+                pair_counts,
+                key = lambda pair: (pair_counts[pair],pair)
+            )
+            max_pair_idx = pair_idx_map[max_pair].copy()
             merges.append(max_pair)
             new_byte_token = bytes()
             for bt in max_pair:
                 new_byte_token += bt
             vocab_dict[len(vocab_dict)] = new_byte_token
+            # 先减去旧的
+            for idx in max_pair_idx:
+                word = words[idx]
+                freq = freqs[idx]
+                for a,b in pairwise(word):
+                    pair_counts[(a,b)] -= freq
+                    pair_idx_map[(a,b)].discard(idx)
+            # 合并
+            bpe_merge(max_pair,max_pair_idx,words)
+            # 再更新新的
+            for idx in max_pair_idx:
+                word = words[idx]
+                freq = freqs[idx]
+                for a,b in pairwise(word):
+                    pair_counts[(a,b)] += freq
+                    pair_idx_map[(a,b)].add(idx)
+            
     return (vocab_dict,merges)
