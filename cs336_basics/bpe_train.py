@@ -1,13 +1,16 @@
 from collections import Counter,defaultdict
 import os
+import argparse
+import time
 import regex as re
+import pickle
 from itertools import pairwise
 from typing import BinaryIO
 from multiprocessing import Pool
 
 
 # gpt2 的正则串，这谁看得懂?
-PAT =  r"""'(?:[sdmt]|ll|ve|re)| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+"""
+GPT2_PAT =  r"""'(?:[sdmt]|ll|ve|re)| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+"""
 
 def find_chunk_boundaries(
     file: BinaryIO,
@@ -15,6 +18,7 @@ def find_chunk_boundaries(
     split_special_token: bytes,
 ) -> list[int]:    
     """
+    根据特殊token进行分割
     举个例子
     假设文件大小 103字节, desired_num_chunks = 4
     那么理论上每个chunk 分成 103 // 4 = 25 个字节,所以初始边界: [0, 25, 50, 75, 103]
@@ -91,7 +95,7 @@ def pretoken_cal(input_path: str,start: int,end: int,pattern: str):
     # 先根据特殊token来分
     chunk_params = re.split(pattern,chunk)
     for params in chunk_params:
-        for i in re.finditer(PAT,params,concurrent=True):
+        for i in re.finditer(GPT2_PAT,params,concurrent=True):
             pretoken_bytes = i.group().encode()
             count_key = tuple(bytes([ch]) for ch in pretoken_bytes)
             pretoken_counts[count_key] += 1
@@ -101,9 +105,10 @@ def train_bpe(
     input_path: str | os.PathLike,
     vocab_size: int,
     special_tokens: list[str],
+    is_serializable: bool = False
 ):
     with open(input_path, "rb") as f:
-        num_processes = 4
+        num_processes = 8
         boundaries = find_chunk_boundaries(f, num_processes, b"<|endoftext|>")
         
         # 词表
@@ -127,6 +132,7 @@ def train_bpe(
         pattern = "|".join(special_tokens_escaped)
         
         pretoken_counts = Counter()
+        freq_count_start = time.perf_counter()
         # 这部分可以多进程并发，也就是一个进程一个chunk
         pool = Pool(processes=num_processes)
         task_params = []
@@ -135,6 +141,9 @@ def train_bpe(
         result = pool.starmap(pretoken_cal,task_params)
         for count_map in result:
             pretoken_counts.update(count_map)
+            
+        freq_count_end = time.perf_counter()
+        print(f"统计频率总耗时: {freq_count_end - freq_count_start:.2f} 秒")
 
         words = list(pretoken_counts)
         freqs = list(pretoken_counts.values())
@@ -174,5 +183,32 @@ def train_bpe(
                 for a,b in pairwise(word):
                     pair_counts[(a,b)] += freq
                     pair_idx_map[(a,b)].add(idx)
-            
+    if is_serializable:
+        with open("vocab.pkl","wb") as f:
+            pickle.dump(vocab_dict,f)
+        with open("merges.pkl","wb") as f:
+            pickle.dump(merges,f)
+        print("序列化保存成功")
+    
     return (vocab_dict,merges)
+
+def main():
+    parser = argparse.ArgumentParser()
+
+    parser.add_argument("--input_path", type=str, required=True)
+    parser.add_argument("--serialize", action="store_true", help="是否序列化保存")
+    parser.add_argument("--vocab_size", type=int, default=10000)
+    parser.add_argument("--special_tokens", type=str, nargs="+", default=["<|endoftext|>"])
+
+    args = parser.parse_args()
+    
+    start = time.perf_counter()
+    
+    train_bpe(args.input_path,args.vocab_size,args.special_tokens,args.serialize)
+
+    end = time.perf_counter()
+    print(f"训练总耗时: {end - start:.2f} 秒")
+
+if __name__ == "__main__":
+    main()
+    
