@@ -1,6 +1,7 @@
 from collections.abc import Iterable
 from cs336_basics import bpe_train
 import regex as re
+import pickle
 from itertools import pairwise
 
 class BPETokenizer:
@@ -34,7 +35,11 @@ class BPETokenizer:
     
     @classmethod
     def from_files(cls, vocab_filepath: str, merges_filepath: str, special_tokens: list[str] | None = None):
-        return NotImplementedError
+        with open(vocab_filepath,"rb") as f:
+            vocab = pickle.load(f)
+        with open(merges_filepath,"rb") as f:
+            merges = pickle.load(f)
+        return cls(vocab,merges,special_tokens)
     
     def encode(self, text: str):
         params = [text]
